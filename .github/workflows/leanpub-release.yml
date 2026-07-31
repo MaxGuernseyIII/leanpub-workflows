@@ -1,0 +1,248 @@
+name: Publish Scheduled Book
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: 'The Leanpub slug for your book'
+        type: string
+        required: true
+    secrets:
+      api-key:
+        description: 'Your Leanpub API Key'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-scheduled-book
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Prepare scheduled release
+        id: release
+        env:
+          REQUESTED_RELEASE_DATE: ${{ github.event.inputs.release_date || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$REQUESTED_RELEASE_DATE" ]]; then
+            release_date="$REQUESTED_RELEASE_DATE"
+          else
+            release_date="$(
+              TZ=America/Los_Angeles date +%Y.%m.%d
+            )"
+          fi
+
+          if [[ ! "$release_date" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$ ]]; then
+            echo "::error::Release date must use YYYY.MM.DD format."
+            exit 1
+          fi
+
+          normalized_date="$(
+            date \
+              -d "${release_date//./-}" \
+              +%Y.%m.%d \
+              2>/dev/null || true
+          )"
+
+          if [[ "$normalized_date" != "$release_date" ]]; then
+            echo "::error::Release date is not a valid calendar date."
+            exit 1
+          fi
+
+          scheduled_book="manuscript/book.${release_date}.txt"
+          scheduled_email="release-email.${release_date}.txt"
+
+          echo "Release date: ${release_date}"
+          echo "Scheduled manuscript: ${scheduled_book}"
+
+          echo "release_date=${release_date}" >> "$GITHUB_OUTPUT"
+
+          if [[ ! -f "$scheduled_book" ]]; then
+            echo "No scheduled manuscript found. Nothing to publish."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+          cp "$scheduled_book" manuscript/book.txt
+
+          if [[ -f "$scheduled_email" ]]; then
+            cp \
+              "$scheduled_email" \
+              "$RUNNER_TEMP/release-email.txt"
+
+            echo "email_readers=true" >> "$GITHUB_OUTPUT"
+
+            release_note_bytes="$(
+              wc -c < "$RUNNER_TEMP/release-email.txt"
+            )"
+
+            echo "Release notes captured: ${release_note_bytes} bytes"
+          else
+            echo "email_readers=false" >> "$GITHUB_OUTPUT"
+            echo "No release notes found."
+          fi
+
+          rm -f "$scheduled_book"
+          rm -f "$scheduled_email"
+
+      - name: Calculate percentage complete
+        id: progress
+        if: steps.release.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chapter_count="$(
+            awk '
+              /^[0-9][0-9][0-9]\.md$/ {
+                chapter = substr($0, 1, 3) + 0
+
+                if (chapter >= 101) {
+                  count++
+                }
+              }
+
+              END {
+                print count + 0
+              }
+            ' manuscript/book.txt
+          )"
+
+          percent_complete=$((chapter_count * 2))
+
+          if (( percent_complete > 100 )); then
+            percent_complete=100
+          fi
+
+          echo \
+            "percent_complete=${percent_complete}" \
+            >> "$GITHUB_OUTPUT"
+
+          echo "Published chapters: ${chapter_count}"
+          echo "Percentage complete: ${percent_complete}%"
+
+      - name: Commit scheduled release
+        if: steps.release.outputs.ready == 'true'
+        env:
+          RELEASE_DATE: ${{ steps.release.outputs.release_date }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config \
+            user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          git commit \
+            -m "Publish scheduled manuscript for ${RELEASE_DATE}"
+
+          git push --atomic origin HEAD:master +HEAD:publish
+
+      - name: Publish to Leanpub
+        if: steps.release.outputs.ready == 'true'
+        env:
+          LEANPUB_API_KEY: ${{ secrets.LEANPUB_API_KEY }}
+          EMAIL_READERS: ${{ steps.release.outputs.email_readers }}
+          PERCENT_COMPLETE: ${{ steps.progress.outputs.percent_complete }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Email readers: ${EMAIL_READERS}"
+          echo "Percentage complete: ${PERCENT_COMPLETE}%"
+
+          curl_args=(
+            --silent
+            --show-error
+            --fail-with-body
+            --request POST
+            --header "Content-Type: application/x-www-form-urlencoded"
+            --data-urlencode "api_key=${LEANPUB_API_KEY}"
+            --data-urlencode "publish[email_readers]=${EMAIL_READERS}"
+            --data-urlencode "publish[percent_complete]=${PERCENT_COMPLETE}"
+          )
+
+          if [[ "$EMAIL_READERS" == "true" ]]; then
+            if [[ ! -f "$RUNNER_TEMP/release-email.txt" ]]; then
+              echo "::error::Release notes were expected but not found."
+              exit 1
+            fi
+
+            curl_args+=(
+              --data-urlencode
+              "publish[release_notes]@${RUNNER_TEMP}/release-email.txt"
+            )
+
+            echo "Publishing with reader notification."
+          else
+            echo "Publishing without reader notification."
+          fi
+
+          response="$(
+            curl \
+              "${curl_args[@]}" \
+              "https://leanpub.com/no-direction/publish.json"
+          )"
+
+          echo "Leanpub response: ${response}"
+
+          if ! jq -e '.success == true' <<< "$response" >/dev/null; then
+            echo "::error::Leanpub did not accept the publish request."
+            exit 1
+          fi
+
+      - name: Wait for Leanpub publication
+        if: steps.release.outputs.ready == 'true'
+        env:
+          LEANPUB_API_KEY: ${{ secrets.LEANPUB_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Give Leanpub time to register the new publishing job.
+          sleep 5
+
+          for attempt in {1..120}; do
+            status="$(
+              curl \
+                --silent \
+                --show-error \
+                --fail-with-body \
+                --get \
+                --data-urlencode "api_key=${LEANPUB_API_KEY}" \
+                "https://leanpub.com/no-direction/job_status.json"
+            )"
+
+            if jq -e \
+              'type == "object" and length == 0' \
+              <<< "$status" \
+              >/dev/null
+            then
+              echo "Leanpub publication completed."
+              exit 0
+            fi
+
+            echo "Leanpub publication is still running."
+            sleep 5
+          done
+
+          echo "::error::Leanpub publication did not complete within ten minutes."
+          exit 1

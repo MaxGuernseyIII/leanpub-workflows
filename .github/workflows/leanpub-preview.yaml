@@ -1,0 +1,25 @@
+name: Automatic Preview on Leanpub
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: 'The Leanpub slug for your book'
+        type: string
+        required: true
+    secrets:
+      api-key:
+        description: 'Your Leanpub API Key'
+        required: true
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    name: 'Start Preview on Leanpub'
+    steps:
+      - name: Trigger New Preview on Leanpub
+        run: |
+          curl -sS --fail-with-body -w "\n%{http_code}" \
+            -X POST https://leanpub.com/${{ inputs.slug }}/preview.json \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "api_key=${{ inputs.api-key }}"
