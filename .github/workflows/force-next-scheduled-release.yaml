@@ -1,0 +1,45 @@
+name: Force Release
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: Leanpub book slug
+        type: string
+        required: true
+      source-branch:
+        description: Branch containing the manuscript; defaults to the caller repository's default branch
+        type: string
+        default: ''
+      publish-branch:
+        description: Branch Leanpub uses for publication
+        type: string
+        default: publish
+      release-directory:
+        description: Repository-relative directory containing the dated release folders
+        type: string
+        default: scheduled
+      timezone:
+        description: IANA timezone used to determine the current date
+        type: string
+        default: America/Los_Angeles
+    secrets:
+      api-key:
+        description: Leanpub API key
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  force-release:
+    uses: ./.github/workflows/leanpub-release.yml
+    with:
+      slug: ${{ inputs.slug }}
+      source-branch: ${{ inputs.source-branch }}
+      publish-branch: ${{ inputs.publish-branch }}
+      release-directory: ${{ inputs.release-directory }}
+      timezone: ${{ inputs.timezone }}
+      force-next-release: true
+    secrets:
+      api-key: ${{ secrets.api-key }}
