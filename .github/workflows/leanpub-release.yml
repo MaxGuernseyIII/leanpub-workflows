@@ -39,7 +39,7 @@ on:
 permissions:
   contents: write
 
-# Force and normal publication share this lock in the calling repository.
+# Hold the publication lock across preparation, publication, and consumption.
 concurrency:
   group: leanpub-scheduled-release
   cancel-in-progress: false
@@ -53,8 +53,16 @@ env:
   LC_ALL: C
 
 jobs:
-  publish:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.release.outputs.ready }}
+      release_date: ${{ steps.release.outputs.release_date }}
+      scheduled_root: ${{ steps.release.outputs.scheduled_root }}
+      percent_complete: ${{ steps.release.outputs.percent_complete }}
+      release_notes: ${{ steps.release.outputs.release_notes }}
+      source_sha: ${{ steps.commit.outputs.source_sha }}
+
     steps:
       - name: Check out source branch
         uses: actions/checkout@v4
@@ -158,6 +166,11 @@ jobs:
             exit 1
           fi
 
+          if [[ ! -f "$RELEASE_DIRECTORY/$soonest/book.txt" ]]; then
+            echo "::error::The next scheduled release has no book.txt."
+            exit 1
+          fi
+
           previous_date="$today"
           for folder in "${folders[@]}"; do
             echo "$folder -> $previous_date"
@@ -208,39 +221,45 @@ jobs:
             exit 0
           fi
 
-          if [[ ! -f "$scheduled_percent" ]]; then
-            echo "::error::Missing percentage-complete file: $scheduled_percent"
-            exit 1
+          PERCENT_COMPLETE=''
+          if [[ -f "$scheduled_percent" ]]; then
+            PERCENT_COMPLETE="$(tr -d '[:space:]' < "$scheduled_percent")"
           fi
-          percent_complete="$(tr -d '[:space:]' < "$scheduled_percent")"
-          # Limit significant digits before integer conversion to avoid overflow.
-          if [[ ! "$percent_complete" =~ ^0*([0-9]{1,3})$ ]]; then
-            echo "::error::Percentage complete must be an integer from 0 through 100."
-            exit 1
-          fi
-          percent_complete=$((10#${BASH_REMATCH[1]}))
-          if (( percent_complete > 100 )); then
-            echo "::error::Percentage complete must be an integer from 0 through 100."
-            exit 1
+          if [[ -n "$PERCENT_COMPLETE" ]]; then
+            if [[ ! "$PERCENT_COMPLETE" =~ ^0*([0-9]{1,3})$ ]]; then
+              echo "::error::Percentage complete must be an integer from 0 through 100."
+              exit 1
+            fi
+            PERCENT_COMPLETE=$((10#${BASH_REMATCH[1]}))
+            if (( PERCENT_COMPLETE > 100 )); then
+              echo "::error::Percentage complete must be an integer from 0 through 100."
+              exit 1
+            fi
           fi
 
           cp -- "$scheduled_book" manuscript/book.txt
-          if [[ -f "$scheduled_email" ]]; then
-            cp -- "$scheduled_email" "$RUNNER_TEMP/release-email.txt"
-            echo "email_readers=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "email_readers=false" >> "$GITHUB_OUTPUT"
-            echo "No release notes found."
+
+          if [[ -s "$scheduled_email" ]]; then
+            delimiter="$(cat /proc/sys/kernel/random/uuid)"
+            while grep -Fxq -- "$delimiter" "$scheduled_email"; do
+              delimiter="$(cat /proc/sys/kernel/random/uuid)"
+            done
+            {
+              printf 'release_notes<<%s\n' "$delimiter"
+              cat -- "$scheduled_email"
+              printf '\n%s\n' "$delimiter"
+            } >> "$GITHUB_OUTPUT"
           fi
 
           {
             echo "ready=true"
-            echo "percent_complete=$percent_complete"
+            echo "percent_complete=$PERCENT_COMPLETE"
             echo "release_date=$release_date"
             echo "scheduled_root=$scheduled_root"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Commit scheduled release
+      - name: Commit scheduled release to source
+        id: commit
         if: steps.release.outputs.ready == 'true'
         env:
           RELEASE_DATE: ${{ steps.release.outputs.release_date }}
@@ -254,79 +273,47 @@ jobs:
           else
             git commit -m "Publish scheduled manuscript for $RELEASE_DATE"
           fi
-          git push --atomic origin "HEAD:refs/heads/$SOURCE_BRANCH" "+HEAD:refs/heads/$PUBLISH_BRANCH"
+          git push origin "HEAD:refs/heads/$SOURCE_BRANCH"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Publish to Leanpub
-        if: steps.release.outputs.ready == 'true'
-        env:
-          LEANPUB_API_KEY: ${{ secrets.api-key }}
-          EMAIL_READERS: ${{ steps.release.outputs.email_readers }}
-          PERCENT_COMPLETE: ${{ steps.release.outputs.percent_complete }}
-        shell: bash
-        run: |
-          set -euo pipefail
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    uses: ./.github/workflows/leanpub-publish.yml
+    with:
+      slug: ${{ inputs.slug }}
+      source-branch: ${{ inputs.source-branch }}
+      publish-branch: ${{ inputs.publish-branch }}
+      percent-complete: ${{ needs.prepare.outputs.percent_complete }}
+      release-notes: ${{ needs.prepare.outputs.release_notes }}
+      expected-source-sha: ${{ needs.prepare.outputs.source_sha }}
+      lock-held: true
+    secrets:
+      api-key: ${{ secrets.api-key }}
 
-          curl_args=(
-            --silent
-            --show-error
-            --fail-with-body
-            --request POST
-            --header "Authorization: Bearer $LEANPUB_API_KEY"
-            --header "Content-Type: application/x-www-form-urlencoded"
-            --data-urlencode "publish[email_readers]=$EMAIL_READERS"
-            --data-urlencode "publish[percent_complete]=$PERCENT_COMPLETE"
-          )
-
-          if [[ "$EMAIL_READERS" == true ]]; then
-            if [[ ! -f "$RUNNER_TEMP/release-email.txt" ]]; then
-              echo "::error::Release notes were expected but not found."
-              exit 1
-            fi
-            curl_args+=(--data-urlencode "publish[release_notes]@$RUNNER_TEMP/release-email.txt")
-          fi
-
-          response="$(curl "${curl_args[@]}" "https://leanpub.com/$LEANPUB_SLUG/publish.json")"
-          if ! jq -e '.success == true' <<< "$response" >/dev/null; then
-            echo "::error::Leanpub did not accept the publish request."
-            exit 1
-          fi
-
-      - name: Wait for Leanpub publication
-        if: steps.release.outputs.ready == 'true'
-        env:
-          LEANPUB_API_KEY: ${{ secrets.api-key }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          sleep 5
-          for attempt in {1..120}; do
-            status="$(curl --silent --show-error --fail-with-body --get \
-              --header "Authorization: Bearer $LEANPUB_API_KEY" \
-              "https://leanpub.com/$LEANPUB_SLUG/job_status.json")"
-
-            if jq -e 'type == "object" and length == 0' <<< "$status" >/dev/null; then
-              echo "Leanpub publication completed."
-              exit 0
-            fi
-
-            echo "Leanpub publication is still running."
-            sleep 5
-          done
-
-          echo "::error::Leanpub publication did not complete within ten minutes."
-          exit 1
+  consume:
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.ready == 'true' && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out published source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish.outputs.published-sha }}
 
       - name: Consume scheduled release
-        if: steps.release.outputs.ready == 'true'
         env:
-          RELEASE_DATE: ${{ steps.release.outputs.release_date }}
-          SCHEDULED_ROOT: ${{ steps.release.outputs.scheduled_root }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
+          SCHEDULED_ROOT: ${{ needs.prepare.outputs.scheduled_root }}
         shell: bash
         run: |
           set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           rm -rf -- "$SCHEDULED_ROOT"
           git add -A -- "$SCHEDULED_ROOT"
           git commit -m "Consume scheduled release for $RELEASE_DATE"
+          # Reject concurrent source changes instead of overwriting them.
           git push --atomic origin "HEAD:refs/heads/$SOURCE_BRANCH" "+HEAD:refs/heads/$PUBLISH_BRANCH"
