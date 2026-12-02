@@ -1,0 +1,52 @@
+name: Create Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable release version, e.g. v1.0.9
+        required: true
+        type: string
+      repair_aliases:
+        description: Repair floating tags for an existing immutable release instead of creating one
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/create-release.yml
+      - scripts/release_versions.py
+      - scripts/test_release_versions.py
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test version selection
+        run: python3 -m unittest discover -s scripts -p test_release_versions.py
+
+  release:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency:
+      group: create-stable-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Create release and update floating tags
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          REPAIR_ALIASES: ${{ inputs.repair_aliases }}
+        run: python3 scripts/release_versions.py
