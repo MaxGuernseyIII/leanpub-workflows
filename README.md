@@ -158,6 +158,38 @@ The publish workflow also exposes internal orchestration inputs expected-source-
 
 Pass the api-key secret to every workflow. Source and publish branches must be different. The schedule directory must be a repository-relative path inside the checkout. The release workflow commits to the calling repository, not this repository.
 
+## Versioned releases
+
+This repository uses stable semantic versions:
+
+| Reference | Meaning |
+| --- | --- |
+| @master | Current development version |
+| @v1 | Highest published stable 1.x.y release |
+| @v1.0 | Highest published stable 1.0.y release |
+| @v1.0.9 | Immutable patch release |
+
+### One-time setup (repository owner)
+
+1. In Settings > General, enable immutable releases. Only full vMAJOR.MINOR.PATCH versions should be GitHub Releases. The major and minor tags must remain ordinary, movable Git tags.
+2. Keep the existing Only Admins Can Tag ruleset active. The default GitHub Actions token cannot bypass it merely by having contents: write. Use a release credential belonging to an authorized bypass actor.
+3. Create a fine-grained personal access token belonging to the repository administrator, limited to this repository. Grant Contents: read and write, Administration: read (to verify immutable releases), and Workflows: read and write (to permit tagging commits containing workflow changes). Alternatively use a suitably scoped GitHub App installation token supplied by a secure token-minting step and explicitly authorize the app in the tag ruleset.
+4. In Settings > Environments, create an environment named release. Under deployment branches and tags, allow only the master branch (not tags or other branches). Add the token as an environment secret named RELEASE_TOKEN. Do not store this privileged credential as an ordinary repository secret. Optionally require owner approval on deployments; disable self-review prevention if the owner must both dispatch and approve.
+
+The workflow only attempts publication for a manual dispatch from master. The protected environment prevents other branches from accessing the release credential. The normal workflow token is read-only. Rotate the release credential as needed.
+
+### Creating a release
+
+In Actions, select Create Release, then Run workflow on master. Enter the full version, such as v1.0.9. Leave repair_aliases unchecked.
+
+The workflow creates an immutable GitHub Release at the exact commit selected at dispatch, generates release notes, then updates the major and minor tags in a single atomic push. Existing fixed tags are rejected, never moved. Drafts and prereleases do not participate in alias selection. Versions are compared numerically: releasing v1.0.10 after v1.1.0 updates v1.0 but leaves v1 at v1.1.0. The highest stable semantic version also determines whether the new release receives GitHub's Latest label.
+
+If the fixed release is created but the alias push fails, resolve the underlying error and run Create Release again with the same version and repair_aliases checked. Repair mode does not create or change a fixed release; it reconciles that major and minor family to their highest immutable published releases. Release operations are serialized, and the alias push rejects intervening changes to the two tags.
+
+Use @v1 in downstream workflows for automatic compatible updates, @v1.0 for minor-line fixes, or an immutable full version for reproducible runs. Existing @master callers remain unchanged.
+
+See [GitHub's immutable release and tag guidance](https://docs.github.com/en/actions/how-tos/create-and-publish-actions/using-immutable-releases-and-tags-to-manage-your-actions-releases).
+
 ## References
 
 - [Leanpub CLI](https://leanpub.com/help/cli)
