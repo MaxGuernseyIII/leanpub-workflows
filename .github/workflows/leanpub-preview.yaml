@@ -4,22 +4,52 @@ on:
   workflow_call:
     inputs:
       slug:
-        description: 'The Leanpub slug for your book'
+        description: Leanpub book slug
         type: string
         required: true
     secrets:
       api-key:
-        description: 'Your Leanpub API Key'
+        description: Leanpub API key
         required: true
+
+permissions: {}
+
+concurrency:
+  group: leanpub-preview-${{ inputs.slug }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   notify:
     runs-on: ubuntu-latest
-    name: 'Start Preview on Leanpub'
     steps:
-      - name: Trigger New Preview on Leanpub
+      - name: Debounce
+        run: sleep 180
+
+      - name: Install Leanpub CLI
+        shell: bash
         run: |
-          curl -sS --fail-with-body -w "\n%{http_code}" \
-            -X POST https://leanpub.com/${{ inputs.slug }}/preview.json \
-            -H "Content-Type: application/x-www-form-urlencoded" \
-            --data-urlencode "api_key=${{ inputs.api-key }}"
+          set -euo pipefail
+          archive=leanpub-x86_64-unknown-linux-musl.tar.gz
+          base_url=https://leanpub.com/downloads/cli/latest
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          curl -fsSLO "$base_url/$archive"
+          curl -fsSLO "$base_url/sha256.sum"
+          sha256sum --check --ignore-missing sha256.sum
+          tar -xzf "$archive"
+          mkdir -p "$RUNNER_TEMP/leanpub-bin"
+          install -m 0755 leanpub "$RUNNER_TEMP/leanpub-bin/leanpub"
+          echo "$RUNNER_TEMP/leanpub-bin" >> "$GITHUB_PATH"
+
+      - name: Trigger preview
+        env:
+          LEANPUB_API_KEY: ${{ secrets.api-key }}
+          LEANPUB_SLUG: ${{ inputs.slug }}
+          LEANPUB_AUTO_UPDATE: 'off'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$LEANPUB_API_KEY" ]] || { echo "::error::Leanpub API key is missing."; exit 1; }
+          [[ "$LEANPUB_SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::Invalid Leanpub slug."; exit 1; }
+          leanpub preview "$LEANPUB_SLUG"
