@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from release_versions import alias_targets, plan_release, version_key
+from release_versions import alias_targets, plan_release, version_key, wait_for_release
 
 
 def release(tag, *, draft=False, prerelease=False, immutable=True):
@@ -90,6 +91,60 @@ class ReleaseVersionsTests(unittest.TestCase):
                 "v1.0.0", [release("v1.0.0", immutable=False)],
                 refs_for("v1.0.0"), True
             )
+
+    @patch("release_versions.time.sleep")
+    @patch("release_versions.remote_tags")
+    @patch("release_versions.list_releases")
+    def test_wait_for_delayed_release_and_tag(self, list_releases, remote_tags, sleep):
+        version = "v1.0.0"
+        visible = [release(version)]
+        refs = refs_for(version)
+        list_releases.side_effect = [[], [release(version, immutable=False)], visible, visible]
+        remote_tags.side_effect = [{}, refs, {}, refs]
+
+        self.assertEqual(
+            wait_for_release("owner/repo", version, expected_sha="a" * 40),
+            (visible, refs),
+        )
+        self.assertEqual(list_releases.call_count, 4)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+
+    @patch("release_versions.time.sleep")
+    @patch("release_versions.remote_tags")
+    @patch("release_versions.list_releases")
+    def test_wait_fails_closed_on_timeout(self, list_releases, remote_tags, sleep):
+        list_releases.return_value = []
+        remote_tags.return_value = {}
+
+        with self.assertRaisesRegex(ValueError, "No floating tags moved"):
+            wait_for_release("owner/repo", "v1.0.0", attempts=3)
+
+        self.assertEqual(list_releases.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch("release_versions.time.sleep")
+    @patch("release_versions.remote_tags")
+    @patch("release_versions.list_releases")
+    def test_wait_rejects_unexpected_fixed_tag_sha(self, list_releases, remote_tags, sleep):
+        list_releases.return_value = [release("v1.0.0")]
+        remote_tags.return_value = refs_for("v1.0.0")
+
+        with self.assertRaisesRegex(ValueError, "does not identify the dispatched commit"):
+            wait_for_release("owner/repo", "v1.0.0", expected_sha="b" * 40)
+
+        sleep.assert_not_called()
+
+    @patch("release_versions.time.sleep")
+    @patch("release_versions.remote_tags")
+    @patch("release_versions.list_releases")
+    def test_wait_in_repair_mode_accepts_existing_release(self, list_releases, remote_tags, sleep):
+        releases = [release("v1.0.0")]
+        refs = refs_for("v1.0.0")
+        list_releases.return_value = releases
+        remote_tags.return_value = refs
+
+        self.assertEqual(wait_for_release("owner/repo", "v1.0.0"), (releases, refs))
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":
