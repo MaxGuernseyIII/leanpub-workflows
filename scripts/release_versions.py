@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
@@ -93,6 +94,39 @@ def commit_for_tag(tag, refs):
     return refs.get(ref + "^{}", refs[ref])
 
 
+def wait_for_release(repo, version, *, expected_sha=None, attempts=6):
+    """Wait for an immutable release and its fixed tag to be visible to readers.
+
+    The release creation response can arrive before the release-list API or Git
+    refs reflect the new release. Retry only these read operations, never POST.
+    """
+    ref = f"refs/tags/{version}"
+    for attempt in range(attempts):
+        releases = list_releases(repo)
+        refs = remote_tags()
+        release = stable_releases(releases).get(version)
+
+        if release is not None and release.get("immutable") is True and ref in refs:
+            if expected_sha is not None and commit_for_tag(version, refs) != expected_sha:
+                raise ValueError("The new release tag does not identify the dispatched commit.")
+            return releases, refs
+
+        if attempt + 1 < attempts:
+            delay = min(2 ** attempt, 16)
+            print(
+                f"Waiting for immutable release {version} and its tag to become visible; "
+                f"retrying in {delay}s.",
+                flush=True,
+            )
+            time.sleep(delay)
+
+    raise ValueError(
+        f"Immutable stable release {version} and its fixed tag were not both "
+        "visible before the retry limit. No floating tags moved. If the release "
+        "exists, rerun with repair_aliases enabled."
+    )
+
+
 def main():
     repo = os.environ["GITHUB_REPOSITORY"]
     version = os.environ["RELEASE_VERSION"]
@@ -111,11 +145,12 @@ def main():
 
     # Use the authenticated release actor, not the default Actions token.
     command("gh", "auth", "setup-git", "--hostname", "github.com")
-    releases = list_releases(repo)
-    refs = remote_tags()
-    aliases, make_latest = plan_release(version, releases, refs, repair)
+    expected_sha = None
 
     if not repair:
+        releases = list_releases(repo)
+        refs = remote_tags()
+        _, make_latest = plan_release(version, releases, refs, repair=False)
         sha = os.environ["GITHUB_SHA"]
         if command("git", "rev-parse", "HEAD") != sha:
             raise ValueError("Checkout is not the requested master commit.")
@@ -131,15 +166,12 @@ def main():
         )
         if not release.get("immutable"):
             raise ValueError("GitHub did not confirm an immutable release. No aliases moved.")
-        refs = remote_tags()
-        if commit_for_tag(version, refs) != sha:
-            raise ValueError("The new release tag does not identify the dispatched commit.")
-        print(f"Created immutable release {version} at {sha}.")
+        expected_sha = sha
+        print(f"Created immutable release {version} at {sha}.", flush=True)
 
-    # Re-read published releases before moving aliases. The fixed tag is never
-    # pushed, deleted, or rewritten, including on repair.
-    releases = list_releases(repo)
-    refs = remote_tags()
+    # Wait for read-side propagation before moving aliases. The fixed tag is
+    # never pushed, deleted, or rewritten, including on repair.
+    releases, refs = wait_for_release(repo, version, expected_sha=expected_sha)
     aliases, _ = plan_release(version, releases, refs, repair=True)
 
     leases = []
