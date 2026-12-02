@@ -1,0 +1,183 @@
+name: Publish Book
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: Leanpub book slug
+        type: string
+        required: true
+      source-branch:
+        description: Branch containing the manuscript; defaults to the caller repository's default branch
+        type: string
+        default: ''
+      publish-branch:
+        description: Branch Leanpub uses for publication
+        type: string
+        default: publish
+      percent-complete:
+        description: Optional completion percentage (0 through 100); blank omits the field
+        type: string
+        default: ''
+      release-notes:
+        description: Optional reader notification text; blank omits notification fields
+        type: string
+        default: ''
+      expected-source-sha:
+        description: Internal orchestration input; reject a source branch that has moved since preparation
+        type: string
+        default: ''
+      lock-held:
+        description: Internal orchestration input; true only when the caller already holds the publication lock
+        type: boolean
+        default: false
+    secrets:
+      api-key:
+        description: Leanpub API key
+        required: true
+    outputs:
+      published-sha:
+        description: Source commit synchronized to the publish branch
+        value: ${{ jobs.publish.outputs.published-sha }}
+
+permissions:
+  contents: write
+
+# A nested scheduled publication must not reacquire its parent's concurrency group.
+concurrency:
+  group: ${{ inputs.lock-held && format('leanpub-publish-inner-{0}-{1}', github.run_id, github.run_attempt) || 'leanpub-scheduled-release' }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_BRANCH: ${{ inputs.source-branch || github.event.repository.default_branch }}
+  PUBLISH_BRANCH: ${{ inputs.publish-branch }}
+  LEANPUB_SLUG: ${{ inputs.slug }}
+  LC_ALL: C
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    outputs:
+      published-sha: ${{ steps.sync.outputs.source_sha }}
+
+    steps:
+      - name: Check out source branch
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/${{ inputs.source-branch || github.event.repository.default_branch }}
+
+      - name: Validate publication inputs
+        id: metadata
+        env:
+          LEANPUB_API_KEY: ${{ secrets.api-key }}
+          PERCENT_COMPLETE: ${{ inputs.percent-complete }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected-source-sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          git check-ref-format "refs/heads/$PUBLISH_BRANCH"
+          if [[ "$SOURCE_BRANCH" == "$PUBLISH_BRANCH" ]]; then
+            echo "::error::Source and publish branches must be different."
+            exit 1
+          fi
+
+          if [[ ! "$LEANPUB_SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Invalid Leanpub slug."
+            exit 1
+          fi
+          if [[ -z "$LEANPUB_API_KEY" ]]; then
+            echo "::error::Leanpub API key is missing."
+            exit 1
+          fi
+          if [[ -n "$PERCENT_COMPLETE" ]]; then
+            if [[ ! "$PERCENT_COMPLETE" =~ ^0*([0-9]{1,3})$ ]]; then
+              echo "::error::Percentage complete must be an integer from 0 through 100."
+              exit 1
+            fi
+            PERCENT_COMPLETE=$((10#${BASH_REMATCH[1]}))
+            if (( PERCENT_COMPLETE > 100 )); then
+              echo "::error::Percentage complete must be an integer from 0 through 100."
+              exit 1
+            fi
+          fi
+
+          if [[ -n "$EXPECTED_SOURCE_SHA" && "$(git rev-parse HEAD)" != "$EXPECTED_SOURCE_SHA" ]]; then
+            echo "::error::Source branch changed after release preparation."
+            exit 1
+          fi
+
+          echo "percent_complete=$PERCENT_COMPLETE" >> "$GITHUB_OUTPUT"
+
+      - name: Synchronize publish branch
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Publication never writes to the source branch.
+          git push origin "+HEAD:refs/heads/$PUBLISH_BRANCH"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to Leanpub
+        env:
+          LEANPUB_API_KEY: ${{ secrets.api-key }}
+          RELEASE_NOTES: ${{ inputs.release-notes }}
+          PERCENT_COMPLETE: ${{ steps.metadata.outputs.percent_complete }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          curl_args=(
+            --silent
+            --show-error
+            --fail-with-body
+            --request POST
+            --header "Authorization: Bearer $LEANPUB_API_KEY"
+            --header "Content-Type: application/x-www-form-urlencoded"
+          )
+          has_metadata=false
+          if [[ -n "$PERCENT_COMPLETE" ]]; then
+            curl_args+=(--data-urlencode "publish[percent_complete]=$PERCENT_COMPLETE")
+            has_metadata=true
+          fi
+          if [[ -n "$RELEASE_NOTES" ]]; then
+            curl_args+=(--data-urlencode "publish[email_readers]=true")
+            curl_args+=(--data-urlencode "publish[release_notes]=$RELEASE_NOTES")
+            has_metadata=true
+          fi
+          if [[ "$has_metadata" == false ]]; then
+            # Send a POST with an empty form body, not empty-valued metadata.
+            curl_args+=(--data '')
+          fi
+
+          response="$(curl "${curl_args[@]}" "https://leanpub.com/$LEANPUB_SLUG/publish.json")"
+          if ! jq -e '.success == true' <<< "$response" >/dev/null; then
+            echo "::error::Leanpub did not accept the publish request."
+            exit 1
+          fi
+
+      - name: Wait for Leanpub publication
+        env:
+          LEANPUB_API_KEY: ${{ secrets.api-key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sleep 5
+          for attempt in {1..120}; do
+            status="$(curl --silent --show-error --fail-with-body --get \
+              --header "Authorization: Bearer $LEANPUB_API_KEY" \
+              "https://leanpub.com/$LEANPUB_SLUG/job_status.json")"
+
+            if jq -e 'type == "object" and length == 0' <<< "$status" >/dev/null; then
+              echo "Leanpub publication completed."
+              exit 0
+            fi
+
+            echo "Leanpub publication is still running."
+            sleep 5
+          done
+
+          echo "::error::Leanpub publication did not complete within ten minutes."
+          exit 1
