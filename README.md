@@ -7,7 +7,7 @@ Reusable GitHub Actions workflows for Leanpub books written using Git/GitHub mod
 - A Leanpub API key with Preview and publish access, stored in the calling repository as the Actions secret LEANPUB_API_KEY.
 - GitHub Actions enabled. Scheduled and forced publishing callers must grant contents: write and allow the Actions token to push to the source and publish branches.
 - Configure Leanpub to read the intended branches for preview and publication. The workflows assume the published manifest is manuscript/book.txt.
-- The examples use @main for convenience; pin a reviewed commit or release tag for production stability.
+- The examples use @master for convenience; pin a reviewed commit or release tag for production stability.
 
 ## Automatic preview
 
@@ -21,7 +21,7 @@ on:
 
 jobs:
   preview:
-    uses: MaxGuernseyIII/leanpub-workflows/.github/workflows/leanpub-preview.yaml@main
+    uses: MaxGuernseyIII/leanpub-workflows/.github/workflows/leanpub-preview.yaml@master
     with:
       slug: your-book-slug
     secrets:
@@ -49,7 +49,7 @@ permissions:
 
 jobs:
   publish:
-    uses: MaxGuernseyIII/leanpub-workflows/.github/workflows/leanpub-release.yml@main
+    uses: MaxGuernseyIII/leanpub-workflows/.github/workflows/leanpub-release.yml@master
     with:
       slug: your-book-slug
       release-date: ${{ inputs.release_date }}
@@ -87,7 +87,7 @@ permissions:
 
 jobs:
   force:
-    uses: MaxGuernseyIII/leanpub-workflows/.github/workflows/force-next-scheduled-release.yaml@main
+    uses: MaxGuernseyIII/leanpub-workflows/.github/workflows/force-next-scheduled-release.yaml@master
     with:
       slug: your-book-slug
     secrets:
